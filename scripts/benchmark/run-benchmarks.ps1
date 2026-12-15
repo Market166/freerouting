@@ -1,6 +1,7 @@
 param(
     # 0 means "use all available processors" (RouterSettings.normalizeMaxThreads(0)). Pass an
-    # explicit number, e.g. -MaxThreads 1, to reproduce a serial-optimizer benchmark.
+    # explicit number, e.g. -MaxThreads 1, to reproduce a serial-optimizer benchmark. The nested
+    # optimizer.max_threads cap is set to the same value by BenchmarkRunner.ps1.
     [string]  $BinariesDir    = "$PSScriptRoot\binaries",
     [string]  $FixturesDir    = "$PSScriptRoot\fixtures",
     [string]  $ResultsDir     = "$PSScriptRoot\results",

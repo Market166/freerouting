@@ -11,11 +11,14 @@ import app.freerouting.board.facade.RoutingBoard;
 import app.freerouting.board.model.items.Item;
 import app.freerouting.board.model.items.Pin;
 import app.freerouting.board.model.items.Trace;
+import app.freerouting.board.model.structure.FixedState;
 import app.freerouting.core.RoutingJob;
 import app.freerouting.geometry.planar.IntVector;
 import app.freerouting.io.BoardReadResult;
 import app.freerouting.io.specctra.DsnTestFixtures;
 import app.freerouting.logger.FRLogger;
+import app.freerouting.rules.Net;
+import app.freerouting.rules.NetClass;
 import app.freerouting.settings.GlobalSettings;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -27,6 +30,86 @@ import org.junit.jupiter.api.io.TempDir;
 class HeadlessBoardManagerLoadChecksumTest {
 
   @TempDir Path tempDir;
+
+  @Test
+  void digestChangesWhenDefaultTraceWidthChanges() throws Exception {
+    RoutingBoard board = DsnTestFixtures.loadBoard("Issue026-J2_reference.dsn");
+    long before = HeadlessBoardManager.calculateStructuralChecksum(board);
+
+    int currentWidth = board.rules.getDefaultNetClass().getTraceHalfWidth(0);
+    board.rules.setDefaultTraceHalfWidths(currentWidth + 1);
+
+    assertNotEquals(
+        before,
+        HeadlessBoardManager.calculateStructuralChecksum(board),
+        "a default trace-width change must change the digest");
+  }
+
+  @Test
+  void digestChangesWhenClearanceMatrixChanges() throws Exception {
+    RoutingBoard board = DsnTestFixtures.loadBoard("Issue026-J2_reference.dsn");
+    long before = HeadlessBoardManager.calculateStructuralChecksum(board);
+
+    int currentValue = board.rules.clearanceMatrix.getValue(0, 0, 0, false);
+    board.rules.clearanceMatrix.setValue(0, 0, currentValue + 100);
+
+    assertNotEquals(
+        before,
+        HeadlessBoardManager.calculateStructuralChecksum(board),
+        "a clearance-matrix change must change the digest");
+  }
+
+  @Test
+  void digestChangesWhenItemFixedStateChanges() throws Exception {
+    RoutingBoard board = DsnTestFixtures.loadBoard("Issue026-J2_reference.dsn");
+    long before = HeadlessBoardManager.calculateStructuralChecksum(board);
+
+    Item item = firstTraceOrPin(board);
+    item.setFixedState(
+        item.getFixedState() == FixedState.USER_FIXED
+            ? FixedState.SHOVE_FIXED
+            : FixedState.USER_FIXED);
+
+    assertNotEquals(
+        before,
+        HeadlessBoardManager.calculateStructuralChecksum(board),
+        "an item fixed-state change must change the digest");
+  }
+
+  @Test
+  void digestChangesWhenItemClearanceClassChanges() throws Exception {
+    RoutingBoard board = DsnTestFixtures.loadBoard("Issue026-J2_reference.dsn");
+    int newClassIndex = board.rules.clearanceMatrix.getClassCount();
+    assertTrue(
+        board.rules.clearanceMatrix.appendClass("digest-clearance-class"),
+        "test clearance class must be appended");
+    long before = HeadlessBoardManager.calculateStructuralChecksum(board);
+
+    firstTraceOrPin(board).setClearanceClassIndex(newClassIndex);
+
+    assertNotEquals(
+        before,
+        HeadlessBoardManager.calculateStructuralChecksum(board),
+        "an item clearance-class change must change the digest");
+  }
+
+  @Test
+  void digestChangesWhenNetClassAssignmentChanges() throws Exception {
+    RoutingBoard board = DsnTestFixtures.loadBoard("Issue026-J2_reference.dsn");
+    NetClass newClass =
+        board.rules.netClasses.append(board.layerStructure, board.rules.clearanceMatrix);
+    newClass.setName("digest-net-class");
+    long before = HeadlessBoardManager.calculateStructuralChecksum(board);
+
+    Net net = board.rules.nets.get(1);
+    assertTrue(net != null, "fixture must have at least one net");
+    net.setClass(newClass);
+
+    assertNotEquals(
+        before,
+        HeadlessBoardManager.calculateStructuralChecksum(board),
+        "a net-class assignment change must change the digest");
+  }
 
   @Test
   void structuralChecksumIsStableAcrossLoadsAndChangesWhenAnItemMoves() throws Exception {
@@ -79,12 +162,17 @@ class HeadlessBoardManagerLoadChecksumTest {
     Files.copy(TestFixtures.resolvePath(fixtureName), tempDir.resolve(targetName));
   }
 
+  private static Item firstTraceOrPin(RoutingBoard board) {
+    return board.getItems().stream()
+        .filter(item -> item instanceof Trace || item instanceof Pin)
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("fixture must contain a trace or a pin"));
+  }
+
   private String loadAndCollectLogs(boolean compareCounterpart) throws Exception {
     GlobalSettings settings = new GlobalSettings();
     settings.featureFlags.compareCounterpartOnLoad = compareCounterpart;
-    assertEquals(
-        compareCounterpart,
-        HeadlessBoardManager.isCounterpartComparisonEnabled(settings));
+    assertEquals(compareCounterpart, HeadlessBoardManager.isCounterpartComparisonEnabled(settings));
 
     GlobalSettings previousSettings = GlobalSettings.current();
     GlobalSettings previousFreeroutingSettings = Freerouting.globalSettings;

@@ -93,6 +93,9 @@ function Invoke-BenchmarkRun {
 
     # Shared parent keys work on both v1.9 and current builds.
     $jvmArgs += "--router.max_threads=$($Settings.max_threads)"
+    # getOptimizerMaxThreads() takes min(optimizer.max_threads, max_threads); pass the nested
+    # value too so a persisted optimizer.max_threads=1 cannot keep the benchmark serial.
+    $jvmArgs += "--router.optimizer.max_threads=$($Settings.max_threads)"
     $jvmArgs += "--router.job_timeout=`"$($Settings.max_time)`""
     $jvmArgs += "--router.optimizer.enabled=$($Settings.optimizer_enabled.ToString().ToLower())"
     $jvmArgs += "--router.fanout.enabled=$($Settings.fanout_enabled.ToString().ToLower())"

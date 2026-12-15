@@ -13,8 +13,11 @@ import app.freerouting.board.model.items.PadPlaneConnection;
 import app.freerouting.board.model.items.Pin;
 import app.freerouting.board.model.items.Trace;
 import app.freerouting.board.model.items.Via;
+import app.freerouting.board.model.structure.AngleRestriction;
 import app.freerouting.board.model.structure.BoardOutline;
 import app.freerouting.board.model.structure.Component;
+import app.freerouting.board.model.structure.Components;
+import app.freerouting.board.model.structure.Layer;
 import app.freerouting.board.model.structure.LayerStructure;
 import app.freerouting.board.model.structure.Unit;
 import app.freerouting.board.state.BoardObservers;
@@ -22,7 +25,10 @@ import app.freerouting.board.state.Communication;
 import app.freerouting.board.trace.PolylineTrace;
 import app.freerouting.core.BoardFileDetails;
 import app.freerouting.core.RoutingJob;
+import app.freerouting.core.library.Package;
+import app.freerouting.core.library.Packages;
 import app.freerouting.core.library.Padstack;
+import app.freerouting.core.library.Padstacks;
 import app.freerouting.core.scoring.BoardStatistics;
 import app.freerouting.datastructures.IdGenerator;
 import app.freerouting.drc.ClearanceViolation;
@@ -30,10 +36,14 @@ import app.freerouting.geometry.planar.Area;
 import app.freerouting.geometry.planar.FloatPoint;
 import app.freerouting.geometry.planar.IntBox;
 import app.freerouting.geometry.planar.IntPoint;
+import app.freerouting.geometry.planar.IntVector;
 import app.freerouting.geometry.planar.Line;
 import app.freerouting.geometry.planar.Point;
 import app.freerouting.geometry.planar.Polyline;
 import app.freerouting.geometry.planar.PolylineShape;
+import app.freerouting.geometry.planar.RationalVector;
+import app.freerouting.geometry.planar.Shape;
+import app.freerouting.geometry.planar.Vector;
 import app.freerouting.gui.workspace.WorkspaceSettings;
 import app.freerouting.gui.workspace.session.InteractiveActionThread;
 import app.freerouting.io.BoardReadResult;
@@ -51,11 +61,19 @@ import app.freerouting.io.specctra.SesWriter;
 import app.freerouting.logger.FRLogger;
 import app.freerouting.management.jobs.ThreadActionListener;
 import app.freerouting.rules.BoardRules;
+import app.freerouting.rules.ClearanceMatrix;
 import app.freerouting.rules.CornerStyle;
 import app.freerouting.rules.DefaultItemClearanceClasses;
+import app.freerouting.rules.DifferentialPair;
 import app.freerouting.rules.DifferentialPairDetector;
+import app.freerouting.rules.DifferentialPairs;
 import app.freerouting.rules.MeanderPatternType;
+import app.freerouting.rules.NetClass;
+import app.freerouting.rules.NetClasses;
 import app.freerouting.rules.NetMeanderConstraint;
+import app.freerouting.rules.ViaInfo;
+import app.freerouting.rules.ViaInfos;
+import app.freerouting.rules.ViaRule;
 import app.freerouting.settings.GlobalSettings;
 import app.freerouting.settings.sources.DefaultSettings;
 import java.io.IOException;
@@ -206,8 +224,8 @@ public class HeadlessBoardManager implements BoardManager {
    *   <li>Determining if a save operation is needed
    * </ul>
    *
-   * <p>The checksum is a structural digest of the in-memory board, updated after successful load
-   * or save operations.
+   * <p>The checksum is a structural digest of the in-memory board, updated after successful load or
+   * save operations.
    *
    * @see #calculateCrc32()
    */
@@ -1208,10 +1226,12 @@ public class HeadlessBoardManager implements BoardManager {
   /**
    * Calculates a CRC32 checksum of the current board state.
    *
-   * <p>The checksum is a deterministic structural digest of the in-memory board: the layer count,
-   * the net table, and every board item (identity, type, layers, nets, and geometry) in id order.
-   * It replaces the old implementation, which serialised the whole board to DSN just to hash the
-   * bytes; that cost about 260 ms on a 7,000-item board and accounted for a fifth of its load time.
+   * <p>The checksum is a deterministic structural digest of the in-memory board: layer names and
+   * types, board rules (clearance matrix, net/via classes, trace widths, via definitions), padstack
+   * and package geometry, components, the net table, and every board item (identity, type, layers,
+   * nets, fixed state, clearance class, and geometry) in id order. It replaces the old
+   * implementation, which serialised the whole board to DSN just to hash the bytes; that cost about
+   * 260 ms on a 7,000-item board and accounted for a fifth of its load time.
    *
    * <p><strong>Use Cases:</strong>
    *
@@ -1242,9 +1262,11 @@ public class HeadlessBoardManager implements BoardManager {
    * Computes the structural digest used by {@link #calculateCrc32()}.
    *
    * <p>Items are sorted by id before hashing, so the result does not depend on the iteration order
-   * of the board's item list. Nets are visited by net number. The digest folds identifiers,
-   * coordinates, layers, and net assignments, so moving or editing a trace, via, or pad changes it
-   * while two loads of the same file produce the same value.
+   * of the board's item list. Nets are visited by net number. The digest folds the persisted board
+   * state: rules, layer names/types, padstack/package geometry, components, item identifiers,
+   * coordinates, fixed state, clearance class, and net assignments. Moving or editing a trace, via,
+   * or pad, or changing a rule, layer, or net class changes it, while two loads of the same file
+   * produce the same value.
    */
   static long calculateStructuralChecksum(RoutingBoard board) {
     CRC32 crc = new CRC32();
@@ -1253,6 +1275,12 @@ public class HeadlessBoardManager implements BoardManager {
     }
 
     updateInt(crc, board.getLayerCount());
+    updateLayers(crc, board.layerStructure);
+    updateCommunication(crc, board.communication);
+    updateRules(crc, board.rules, board.getLayerCount());
+    updatePadstacks(crc, board.library == null ? null : board.library.padstacks);
+    updatePackages(crc, board.library == null ? null : board.library.packages);
+    updateComponents(crc, board.components);
 
     var nets = board.rules.nets;
     int netCount = nets.maxNetNumber();
@@ -1266,6 +1294,8 @@ public class HeadlessBoardManager implements BoardManager {
       updateInt(crc, net.netNumber);
       updateInt(crc, net.subnetNumber);
       updateString(crc, net.name);
+      NetClass netClass = net.getNetClass();
+      updateString(crc, netClass == null ? null : netClass.getName());
     }
 
     List<Item> items = new ArrayList<>(board.getItems());
@@ -1277,12 +1307,305 @@ public class HeadlessBoardManager implements BoardManager {
     return crc.getValue();
   }
 
+  private static void updateLayers(CRC32 crc, LayerStructure layerStructure) {
+    if (layerStructure == null || layerStructure.layers == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, layerStructure.layers.length);
+    for (Layer layer : layerStructure.layers) {
+      if (layer == null) {
+        updateInt(crc, -1);
+        continue;
+      }
+      updateString(crc, layer.name);
+      updateInt(crc, layer.isSignal ? 1 : 0);
+      updateNullableDouble(crc, layer.zMm);
+    }
+  }
+
+  private static void updateCommunication(CRC32 crc, Communication communication) {
+    if (communication == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, 1);
+    updateInt(crc, communication.unit == null ? -1 : communication.unit.ordinal());
+    updateInt(crc, communication.resolution);
+  }
+
+  private static void updateRules(CRC32 crc, BoardRules rules, int layerCount) {
+    if (rules == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, 1);
+    updateInt(crc, rules.getMinAllowedTraceHalfWidth());
+    updateInt(crc, rules.getHoleClearance());
+    updateInt(crc, rules.getMinHoleToHole());
+    updateInt(crc, rules.isExactCopper() ? 1 : 0);
+    updateInt(crc, rules.isViaInPad() ? 1 : 0);
+    updateInt(crc, rules.isViaTouchingPad() ? 1 : 0);
+    updateInt(crc, rules.getIgnoreConduction() ? 1 : 0);
+    updateInt(crc, rules.getUseSlowAutorouteAlgorithm() ? 1 : 0);
+    updateDouble(crc, rules.getPinEdgeToTurnDist());
+    AngleRestriction angleRestriction = rules.getTraceAngleRestriction();
+    updateInt(crc, angleRestriction == null ? -1 : angleRestriction.ordinal());
+    updateClearanceMatrix(crc, rules.clearanceMatrix, layerCount);
+    updateNetClasses(crc, rules.netClasses, layerCount);
+    updateViaInfos(crc, rules.viaInfos);
+    updateViaRules(crc, rules.viaRules);
+    updateDifferentialPairs(crc, rules.differentialPairs);
+  }
+
+  private static void updateClearanceMatrix(
+      CRC32 crc, ClearanceMatrix clearanceMatrix, int layerCount) {
+    if (clearanceMatrix == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    int classCount = clearanceMatrix.getClassCount();
+    updateInt(crc, classCount);
+    updateInt(crc, layerCount);
+    for (int classIndex = 0; classIndex < classCount; classIndex++) {
+      updateString(crc, clearanceMatrix.getName(classIndex));
+    }
+    for (int firstClass = 0; firstClass < classCount; firstClass++) {
+      for (int secondClass = 0; secondClass < classCount; secondClass++) {
+        for (int layer = 0; layer < layerCount; layer++) {
+          updateInt(crc, clearanceMatrix.getValue(firstClass, secondClass, layer, false));
+        }
+      }
+    }
+  }
+
+  private static void updateNetClasses(CRC32 crc, NetClasses netClasses, int layerCount) {
+    int count = netClasses == null ? 0 : netClasses.count();
+    updateInt(crc, count);
+    for (int index = 0; index < count; index++) {
+      updateNetClass(crc, netClasses.get(index), layerCount);
+    }
+  }
+
+  private static void updateNetClass(CRC32 crc, NetClass netClass, int layerCount) {
+    if (netClass == null) {
+      updateInt(crc, -1);
+      return;
+    }
+    updateString(crc, netClass.getName());
+    for (int layer = 0; layer < layerCount; layer++) {
+      updateInt(crc, netClass.getTraceHalfWidth(layer));
+      updateInt(crc, netClass.isActiveRoutingLayer(layer) ? 1 : 0);
+    }
+    updateInt(crc, netClass.getTraceClearanceClass());
+    updateInt(crc, netClass.isShoveFixed() ? 1 : 0);
+    updateInt(crc, netClass.getPullTight() ? 1 : 0);
+    updateInt(crc, netClass.getIgnoreCyclesWithAreas() ? 1 : 0);
+    updateInt(crc, netClass.isIgnoredByAutorouter ? 1 : 0);
+    updateInt(crc, netClass.isRoutedFirst ? 1 : 0);
+    updateDouble(crc, netClass.getMinimumTraceLength());
+    updateDouble(crc, netClass.getMaximumTraceLength());
+    updateString(crc, netClass.getMeanderConstraint().toString());
+    ViaRule viaRule = netClass.getViaRule();
+    updateString(crc, viaRule == null ? null : viaRule.name);
+    DefaultItemClearanceClasses defaults = netClass.defaultItemClearanceClasses;
+    for (DefaultItemClearanceClasses.ItemClass itemClass :
+        DefaultItemClearanceClasses.ItemClass.values()) {
+      updateInt(crc, defaults.get(itemClass));
+    }
+  }
+
+  private static void updateViaInfos(CRC32 crc, ViaInfos viaInfos) {
+    int count = viaInfos == null ? 0 : viaInfos.count();
+    updateInt(crc, count);
+    for (int index = 0; index < count; index++) {
+      updateViaInfo(crc, viaInfos.get(index));
+    }
+  }
+
+  private static void updateViaInfo(CRC32 crc, ViaInfo viaInfo) {
+    if (viaInfo == null) {
+      updateInt(crc, -1);
+      return;
+    }
+    updateString(crc, viaInfo.getName());
+    Padstack padstack = viaInfo.getPadstack();
+    updateInt(crc, padstack == null ? -1 : padstack.id);
+    updateInt(crc, viaInfo.getClearanceClassIndex());
+    updateInt(crc, viaInfo.attachSmdAllowed() ? 1 : 0);
+  }
+
+  private static void updateViaRules(CRC32 crc, List<ViaRule> viaRules) {
+    int count = viaRules == null ? 0 : viaRules.size();
+    updateInt(crc, count);
+    for (ViaRule viaRule : viaRules) {
+      if (viaRule == null) {
+        updateInt(crc, -1);
+        continue;
+      }
+      updateString(crc, viaRule.name);
+      updateInt(crc, viaRule.viaCount());
+      for (int index = 0; index < viaRule.viaCount(); index++) {
+        updateViaInfo(crc, viaRule.getVia(index));
+      }
+    }
+  }
+
+  private static void updateDifferentialPairs(CRC32 crc, DifferentialPairs differentialPairs) {
+    int count = differentialPairs == null ? 0 : differentialPairs.count();
+    updateInt(crc, count);
+    if (count == 0) {
+      return;
+    }
+    List<DifferentialPair> pairs = new ArrayList<>(differentialPairs.all());
+    pairs.sort(Comparator.comparing(Object::toString));
+    for (DifferentialPair pair : pairs) {
+      updateString(crc, pair.toString());
+    }
+  }
+
+  private static void updatePadstacks(CRC32 crc, Padstacks padstacks) {
+    int count = padstacks == null ? 0 : padstacks.count();
+    updateInt(crc, count);
+    for (int id = 1; id <= count; id++) {
+      updatePadstack(crc, padstacks.get(id));
+    }
+  }
+
+  private static void updatePadstack(CRC32 crc, Padstack padstack) {
+    if (padstack == null) {
+      updateInt(crc, -1);
+      return;
+    }
+    updateInt(crc, padstack.id);
+    updateString(crc, padstack.name);
+    updateInt(crc, padstack.fromLayer());
+    updateInt(crc, padstack.toLayer());
+    updateInt(crc, padstack.attachAllowed ? 1 : 0);
+    updateInt(crc, padstack.placedAbsolute ? 1 : 0);
+    updateInt(crc, padstack.holeOnly ? 1 : 0);
+    updateInt(crc, padstack.hasNonConvexGeometry() ? 1 : 0);
+    updateDouble(crc, padstack.getDrillRadius());
+    updateNullableDouble(crc, padstack.getExplicitDrillRadius());
+    for (int layer = 0; layer < padstack.boardLayerCount(); layer++) {
+      updateArea(crc, padstack.getShape(layer));
+      var auxiliaryShapes = padstack.getAuxiliaryShapes(layer);
+      if (auxiliaryShapes == null) {
+        updateInt(crc, 0);
+      } else {
+        updateInt(crc, auxiliaryShapes.length);
+        for (var auxiliaryShape : auxiliaryShapes) {
+          updateArea(crc, auxiliaryShape);
+        }
+      }
+    }
+  }
+
+  private static void updatePackages(CRC32 crc, Packages packages) {
+    int count = packages == null ? 0 : packages.count();
+    updateInt(crc, count);
+    for (int id = 1; id <= count; id++) {
+      updatePackage(crc, packages.get(id));
+    }
+  }
+
+  private static void updatePackage(CRC32 crc, Package pkg) {
+    if (pkg == null) {
+      updateInt(crc, -1);
+      return;
+    }
+    updateInt(crc, pkg.id);
+    updateString(crc, pkg.name);
+    updateInt(crc, pkg.isFront ? 1 : 0);
+    updateInt(crc, pkg.pinCount());
+    for (int pinIndex = 0; pinIndex < pkg.pinCount(); pinIndex++) {
+      Package.Pin pin = pkg.getPin(pinIndex);
+      if (pin == null) {
+        updateInt(crc, -1);
+        continue;
+      }
+      updateString(crc, pin.name);
+      updateInt(crc, pin.padstackId);
+      updateVector(crc, pin.relativeLocation);
+      updateDouble(crc, pin.rotationInDegree);
+    }
+    Shape[] outline = pkg.outline;
+    if (outline == null) {
+      updateInt(crc, 0);
+    } else {
+      updateInt(crc, outline.length);
+      for (Shape shape : outline) {
+        updateArea(crc, shape);
+      }
+    }
+    double[] outlineWidths = pkg.outlineWidths;
+    updateInt(crc, outlineWidths == null ? 0 : outlineWidths.length);
+    if (outlineWidths != null) {
+      for (double width : outlineWidths) {
+        updateDouble(crc, width);
+      }
+    }
+    boolean[] outlineIsClosed = pkg.outlineIsClosed;
+    updateInt(crc, outlineIsClosed == null ? 0 : outlineIsClosed.length);
+    if (outlineIsClosed != null) {
+      for (boolean closed : outlineIsClosed) {
+        updateInt(crc, closed ? 1 : 0);
+      }
+    }
+    updateKeepouts(crc, pkg.keepouts);
+    updateKeepouts(crc, pkg.viaKeepouts);
+    updateKeepouts(crc, pkg.placeKeepoutArr);
+  }
+
+  private static void updateKeepouts(CRC32 crc, Package.Keepout[] keepouts) {
+    updateInt(crc, keepouts == null ? 0 : keepouts.length);
+    if (keepouts == null) {
+      return;
+    }
+    for (Package.Keepout keepout : keepouts) {
+      if (keepout == null) {
+        updateInt(crc, -1);
+        continue;
+      }
+      updateString(crc, keepout.name);
+      updateInt(crc, keepout.layer);
+      updateArea(crc, keepout.area);
+    }
+  }
+
+  private static void updateComponents(CRC32 crc, Components components) {
+    int count = components == null ? 0 : components.count();
+    updateInt(crc, count);
+    if (count == 0) {
+      return;
+    }
+    List<Component> allComponents = new ArrayList<>();
+    for (Component component : components.getAll()) {
+      allComponents.add(component);
+    }
+    allComponents.sort(Comparator.comparingInt(component -> component.id));
+    for (Component component : allComponents) {
+      updateInt(crc, component.id);
+      updateString(crc, component.name);
+      updateString(crc, component.getPartNumber());
+      updateInt(crc, component.positionFixed ? 1 : 0);
+      updateInt(crc, component.placedOnFront() ? 1 : 0);
+      updateDouble(crc, component.getRotationInDegree());
+      updateFloatPoint(crc, component.getExactLocation());
+      Package pkg = component.getPackage();
+      updateInt(crc, pkg == null ? -1 : pkg.id);
+      updateString(crc, pkg == null ? null : pkg.name);
+    }
+  }
+
   private static void updateItem(CRC32 crc, Item item) {
     updateInt(crc, item.getId());
     updateInt(crc, item.getBoardItemType().ordinal());
     updateInt(crc, item.firstLayer());
     updateInt(crc, item.lastLayer());
     updateInt(crc, item.getComponentId());
+    updateInt(crc, item.getFixedState() == null ? -1 : item.getFixedState().ordinal());
+    updateInt(crc, item.clearanceClassIndex());
 
     int netCount = item.netCount();
     int[] netNumbers = new int[netCount];
@@ -1311,12 +1634,30 @@ public class HeadlessBoardManager implements BoardManager {
         updateInt(crc, padstack.id);
         updateString(crc, padstack.name);
       }
+      if (item instanceof Pin pin) {
+        updateInt(crc, pin.getPinIndex());
+        updateString(crc, pin.name());
+      }
       updateBox(crc, item.boundingBox());
     } else if (item instanceof ObstacleArea area) {
       updateString(crc, area.name);
       updateBox(crc, item.boundingBox());
       updateArea(crc, area.getArea());
+      if (area instanceof ConductionArea conductionArea) {
+        updateInt(crc, conductionArea.getIsFilled() ? 1 : 0);
+        updateInt(crc, conductionArea.getIsObstacle() ? 1 : 0);
+        updateInt(crc, conductionArea.getFillClearance());
+        updateInt(crc, conductionArea.getFillMinWidth());
+        updateInt(crc, conductionArea.getFillEdgeClearance());
+        updateInt(crc, conductionArea.hasCornerFillets() ? 1 : 0);
+        updateInt(crc, conductionArea.getCornerSmoothing());
+        PadPlaneConnection.Mode padConnection = conductionArea.getPadConnection();
+        updateInt(crc, padConnection == null ? -1 : padConnection.ordinal());
+        updateInt(crc, conductionArea.getThermalGap());
+        updateInt(crc, conductionArea.getThermalSpokeWidth());
+      }
     } else if (item instanceof BoardOutline outline) {
+      updateInt(crc, outline.keepoutOutsideOutlineGenerated() ? 1 : 0);
       updateOutline(crc, outline);
     } else {
       updateBox(crc, item.boundingBox());
@@ -1347,7 +1688,35 @@ public class HeadlessBoardManager implements BoardManager {
       updateInt(crc, 0);
       return;
     }
-    FloatPoint[] corners = area.cornerApproxArr();
+    updateInt(crc, 1);
+    updateString(crc, area.getClass().getName());
+    updateBox(crc, area.boundingBox());
+    updateCorners(crc, area.cornerApproxArr());
+    Shape border = area.getBorder();
+    if (border != null && border != area) {
+      updateShape(crc, border);
+    }
+    Shape[] holes = area.getHoles();
+    updateInt(crc, holes == null ? 0 : holes.length);
+    if (holes != null) {
+      for (Shape hole : holes) {
+        updateShape(crc, hole);
+      }
+    }
+  }
+
+  private static void updateShape(CRC32 crc, Shape shape) {
+    if (shape == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, 1);
+    updateString(crc, shape.getClass().getName());
+    updateBox(crc, shape.boundingBox());
+    updateCorners(crc, shape.cornerApproxArr());
+  }
+
+  private static void updateCorners(CRC32 crc, FloatPoint[] corners) {
     if (corners == null) {
       updateInt(crc, 0);
       return;
@@ -1398,6 +1767,33 @@ public class HeadlessBoardManager implements BoardManager {
     }
   }
 
+  private static void updateVector(CRC32 crc, Vector vector) {
+    if (vector == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, 1);
+    if (vector instanceof IntVector intVector) {
+      updateInt(crc, intVector.x);
+      updateInt(crc, intVector.y);
+    } else {
+      RationalVector rationalVector = (RationalVector) vector;
+      updateBigInteger(crc, rationalVector.x);
+      updateBigInteger(crc, rationalVector.y);
+      updateBigInteger(crc, rationalVector.z);
+    }
+  }
+
+  private static void updateFloatPoint(CRC32 crc, FloatPoint point) {
+    if (point == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, 1);
+    updateDouble(crc, point.x);
+    updateDouble(crc, point.y);
+  }
+
   private static void updateBigInteger(CRC32 crc, BigInteger value) {
     byte[] bytes = value.toByteArray();
     updateInt(crc, bytes.length);
@@ -1418,6 +1814,15 @@ public class HeadlessBoardManager implements BoardManager {
     long bits = Double.doubleToLongBits(value);
     updateInt(crc, (int) (bits >>> 32));
     updateInt(crc, (int) bits);
+  }
+
+  private static void updateNullableDouble(CRC32 crc, Double value) {
+    if (value == null) {
+      updateInt(crc, 0);
+      return;
+    }
+    updateInt(crc, 1);
+    updateDouble(crc, value);
   }
 
   private static void updateInt(CRC32 crc, int value) {
@@ -1759,7 +2164,8 @@ public class HeadlessBoardManager implements BoardManager {
    * saved state.
    *
    * <p>Produces the same bytes as {@link #saveAsSpecctraSessionSes}, but leaves {@link
-   * #originalBoardChecksum} untouched, so the saved-state checksum is not recomputed. Meant for output snapshots published while a job is still routing.
+   * #originalBoardChecksum} untouched, so the saved-state checksum is not recomputed. Meant for
+   * output snapshots published while a job is still routing.
    *
    * @param outputStream the stream to write SES data to (caller must close)
    * @param designName the design name to include in the SES file header
