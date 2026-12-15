@@ -25,6 +25,8 @@ import app.freerouting.board.state.Communication;
 import app.freerouting.board.trace.PolylineTrace;
 import app.freerouting.core.BoardFileDetails;
 import app.freerouting.core.RoutingJob;
+import app.freerouting.core.library.LogicalPart;
+import app.freerouting.core.library.LogicalParts;
 import app.freerouting.core.library.Package;
 import app.freerouting.core.library.Packages;
 import app.freerouting.core.library.Padstack;
@@ -70,6 +72,7 @@ import app.freerouting.rules.DifferentialPairs;
 import app.freerouting.rules.MeanderPatternType;
 import app.freerouting.rules.NetClass;
 import app.freerouting.rules.NetClasses;
+import app.freerouting.rules.NetLengthConstraint;
 import app.freerouting.rules.NetMeanderConstraint;
 import app.freerouting.rules.ViaInfo;
 import app.freerouting.rules.ViaInfos;
@@ -1280,6 +1283,7 @@ public class HeadlessBoardManager implements BoardManager {
     updateRules(crc, board.rules, board.getLayerCount());
     updatePadstacks(crc, board.library == null ? null : board.library.padstacks);
     updatePackages(crc, board.library == null ? null : board.library.packages);
+    updateLogicalParts(crc, board.library == null ? null : board.library.logicalParts);
     updateComponents(crc, board.components);
 
     var nets = board.rules.nets;
@@ -1294,8 +1298,22 @@ public class HeadlessBoardManager implements BoardManager {
       updateInt(crc, net.netNumber);
       updateInt(crc, net.subnetNumber);
       updateString(crc, net.name);
+      updateInt(crc, net.containsPlane() ? 1 : 0);
+      updateInt(crc, net.isIgnoredByAutorouter() ? 1 : 0);
+      updateInt(crc, net.isRoutedFirst() ? 1 : 0);
       NetClass netClass = net.getNetClass();
       updateString(crc, netClass == null ? null : netClass.getName());
+      updateInt(crc, net.hasExplicitLengthConstraint() ? 1 : 0);
+      NetLengthConstraint lengthConstraint = net.getExplicitLengthConstraint();
+      if (lengthConstraint != null) {
+        updateDouble(crc, lengthConstraint.minLength());
+        updateDouble(crc, lengthConstraint.maxLength());
+      }
+      updateInt(crc, net.hasExplicitMeanderConstraint() ? 1 : 0);
+      NetMeanderConstraint meanderConstraint = net.getExplicitMeanderConstraint();
+      if (meanderConstraint != null) {
+        updateString(crc, meanderConstraint.toString());
+      }
     }
 
     List<Item> items = new ArrayList<>(board.getItems());
@@ -1527,6 +1545,7 @@ public class HeadlessBoardManager implements BoardManager {
       updateString(crc, pin.name);
       updateInt(crc, pin.padstackId);
       updateVector(crc, pin.relativeLocation);
+      updateFloatPoint(crc, pin.getExactRelativeLocation());
       updateDouble(crc, pin.rotationInDegree);
     }
     Shape[] outline = pkg.outline;
@@ -1573,7 +1592,36 @@ public class HeadlessBoardManager implements BoardManager {
     }
   }
 
+  private static void updateLogicalParts(CRC32 crc, LogicalParts logicalParts) {
+    int count = logicalParts == null ? 0 : logicalParts.count();
+    updateInt(crc, count);
+    for (int id = 1; id <= count; id++) {
+      LogicalPart logicalPart = logicalParts.get(id);
+      if (logicalPart == null) {
+        updateInt(crc, -1);
+        continue;
+      }
+      updateInt(crc, logicalPart.id);
+      updateString(crc, logicalPart.name);
+      updateInt(crc, logicalPart.pinCount());
+      for (int pinIndex = 0; pinIndex < logicalPart.pinCount(); pinIndex++) {
+        LogicalPart.PartPin partPin = logicalPart.getPin(pinIndex);
+        if (partPin == null) {
+          updateInt(crc, -1);
+          continue;
+        }
+        updateInt(crc, partPin.pinIndex);
+        updateString(crc, partPin.pinName);
+        updateString(crc, partPin.gateName);
+        updateInt(crc, partPin.gateSwapCode);
+        updateString(crc, partPin.gatePinName);
+        updateInt(crc, partPin.gatePinSwapCode);
+      }
+    }
+  }
+
   private static void updateComponents(CRC32 crc, Components components) {
+    updateInt(crc, components != null && components.getFlipStyleRotateFirst() ? 1 : 0);
     int count = components == null ? 0 : components.count();
     updateInt(crc, count);
     if (count == 0) {
@@ -1595,6 +1643,9 @@ public class HeadlessBoardManager implements BoardManager {
       Package pkg = component.getPackage();
       updateInt(crc, pkg == null ? -1 : pkg.id);
       updateString(crc, pkg == null ? null : pkg.name);
+      LogicalPart logicalPart = component.getLogicalPart();
+      updateInt(crc, logicalPart == null ? -1 : logicalPart.id);
+      updateString(crc, logicalPart == null ? null : logicalPart.name);
     }
   }
 
