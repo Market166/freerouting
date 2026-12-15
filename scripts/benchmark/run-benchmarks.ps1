@@ -1,4 +1,6 @@
 param(
+    # 0 means "use all available processors" (RouterSettings.normalizeMaxThreads(0)). Pass an
+    # explicit number, e.g. -MaxThreads 1, to reproduce a serial-optimizer benchmark.
     [string]  $BinariesDir    = "$PSScriptRoot\binaries",
     [string]  $FixturesDir    = "$PSScriptRoot\fixtures",
     [string]  $ResultsDir     = "$PSScriptRoot\results",
@@ -7,7 +9,7 @@ param(
     [string]  $WebsiteHtml    = "$PSScriptRoot\..\..\website\benchmarks.html",
     [int]     $MaxPasses      = 500,
     [string]  $MaxTime        = "06:00:00",
-    [int]     $MaxThreads     = 1,
+    [int]     $MaxThreads     = 0,
     [string]  $HeapMax        = "8g",
     [string]  $LogLevel       = "INFO",
     [bool]    $FanoutEnabled  = $true,

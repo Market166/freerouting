@@ -40,4 +40,14 @@ public class FeatureFlagsSettings implements Serializable {
    */
   @SerializedName("load_adjacent_files")
   public boolean loadAdjacentFiles;
+
+  /**
+   * Whether a board load compares the loaded board against a sibling file in the other supported
+   * format ({@code .json} next to {@code .dsn}, or vice versa) and logs the differences. The
+   * comparison parses the sibling board and diffs both boards, which can add most of a second to a
+   * large load; it is therefore opt-in. The explicit {@code compare} CLI command is independent of
+   * this flag. Default is false.
+   */
+  @SerializedName("compare_counterpart_on_load")
+  public boolean compareCounterpartOnLoad;
 }
